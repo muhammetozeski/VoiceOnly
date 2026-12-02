@@ -1,0 +1,13 @@
+[bin/]
+[obj/]
+bin/
+obj/
+publish/
+AppCache/
+UserData/
+UserCache/
+*.user
+*.suo
+.vs/
+Imzalama.pfx
+PFX-PAROLA.txt

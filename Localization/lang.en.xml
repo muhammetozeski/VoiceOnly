@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<strings>
+  <LanguageName>English</LanguageName>
+  <s name="AppTitle">VoiceOnly</s>
+  <s name="AlreadyRunning">VoiceOnly is already running.</s>
+  <s name="ButtonStarting">Starting...</s>
+  <s name="ButtonStart">Start</s>
+  <s name="ButtonStop">Stop</s>
+  <s name="ToggleAutoStart">Auto Start</s>
+  <s name="CpuFormat">CPU: {0:0.0}%</s>
+  <s name="GpuFormat">GPU: {0:0}%</s>
+  <s name="StatusPrefix">Status: {0}</s>
+  <s name="StatePreparing">Preparing</s>
+  <s name="StateRunning">Running</s>
+  <s name="StateError">Error</s>
+  <s name="StateReady">Ready</s>
+  <s name="LogCheckingAudioConnection">Checking audio output connection...</s>
+  <s name="LogInstallingAudioHook">Setting up audio output connection for the first time (awaiting administrator approval)...</s>
+  <s name="LogAudioHookReady">Audio output connection ready ({0}).</s>
+  <s name="LogWarmingUpGpu">Preparing speech isolation model ({0})...</s>
+  <s name="LogWarmingUpCpu">Preparing speech isolation model (CPU)...</s>
+  <s name="LogGpuFallbackToCpu">GPU initialization failed, switched to CPU mode.</s>
+  <s name="LogRunningActive">Active — blocking background music and passing human speech.</s>
+  <s name="LogStoppedReady">Stopped — audio is passing through directly.</s>
+  <s name="LogDeviceSwitched">Default audio output changed ({0}), connection updated.</s>
+  <s name="LogErrorAudioSetupCanceled">Audio output setup was canceled or could not be completed.</s>
+  <s name="LogErrorStartupFailed">Startup could not be completed. Details were written to the log file.</s>
+</strings>

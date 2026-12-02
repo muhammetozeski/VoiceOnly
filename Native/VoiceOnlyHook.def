@@ -1,0 +1,4 @@
+LIBRARY "VoiceOnlyHook"
+EXPORTS
+    DllCanUnloadNow     PRIVATE
+    DllGetClassObject   PRIVATE
