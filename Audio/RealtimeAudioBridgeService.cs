@@ -3,12 +3,15 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using VoiceOnly.Localization;
 using Windows.Win32;
+using Windows.Win32.Foundation;
+using Windows.Win32.Media.Audio;
+using Windows.Win32.System.Com;
 
 namespace VoiceOnly.Audio;
 
 /// <summary>
-/// Coordinates endpoint verification, ONNX speech isolator warmup, shared-memory IPC with the Windows audio service,
-/// and the real-time audio filtering worker thread.
+/// Coordinates endpoint verification, ONNX speech isolator warmup, file-backed shared-memory IPC
+/// with the Windows audio service, silent standby-prevention stream, and the real-time audio worker thread.
 /// </summary>
 internal sealed class RealtimeAudioBridgeService : IDisposable
 {
@@ -16,7 +19,9 @@ internal sealed class RealtimeAudioBridgeService : IDisposable
     const int RingCapacityFrames = 16384;
     const int RingMask = RingCapacityFrames - 1;
     const int HeaderSizeBytes = 72;
-    const int TotalBridgeBytes = HeaderSizeBytes + (RingCapacityFrames * 2 * sizeof(float) * 2);
+
+    /// <summary>Exact byte length of the file-backed shared audio bridge.</summary>
+    public const int TotalBridgeBytes = HeaderSizeBytes + (RingCapacityFrames * 2 * sizeof(float) * 2);
 
     [StructLayout(LayoutKind.Sequential, Pack = 8)]
     struct BridgeHeader
@@ -36,7 +41,7 @@ internal sealed class RealtimeAudioBridgeService : IDisposable
         public int OutWritePos;
         public int OutReadPos;
         public int Primed;
-        public int Reserved;
+        public int HookInitCount;
     }
 
     readonly object _lifecycleLock = new();
@@ -44,10 +49,10 @@ internal sealed class RealtimeAudioBridgeService : IDisposable
     MemoryMappedFile? _mmf;
     MemoryMappedViewAccessor? _accessor;
     nint _basePtr;
-    EventWaitHandle? _inputEvent;
     CancellationTokenSource? _workerCts;
     Thread? _workerThread;
-    string _activeEndpointGuid = string.Empty;
+    CancellationTokenSource? _keepAliveCts;
+    Thread? _keepAliveThread;
 
     /// <summary>Gets whether real-time speech filtering is currently running.</summary>
     public bool IsRunning { get; private set; }
@@ -55,9 +60,14 @@ internal sealed class RealtimeAudioBridgeService : IDisposable
     /// <summary>Gets whether the ONNX speech isolator is currently executing on an NVIDIA GPU.</summary>
     public bool IsUsingGpu => _isolator?.IsUsingGpu ?? false;
 
+    /// <summary>Gets the current hook callback count observed from the Windows audio graph.</summary>
+    public unsafe int CurrentHookCallbackCount => _basePtr != 0
+        ? Volatile.Read(ref ((BridgeHeader*)_basePtr)->HookCallbackCount)
+        : 0;
+
     /// <summary>
     /// Ensures the audio output hook is configured, warms up the speech model, opens the shared-memory bridge,
-    /// and starts real-time background music suppression.
+    /// verifies live audio graph callbacks, and starts real-time background music suppression.
     /// </summary>
     /// <param name="reportUserLog">Callback for concise user-visible status messages.</param>
     /// <param name="cancellationToken">Cancellation token for aborting startup.</param>
@@ -76,12 +86,11 @@ internal sealed class RealtimeAudioBridgeService : IDisposable
             if (!configured)
             {
                 reportUserLog(Strings.LogInstallingAudioHook);
-                bool installed = await Task.Run(EndpointSetupService.RunElevatedInstall, cancellationToken).ConfigureAwait(false);
+                bool installed = await Task.Run(() => EndpointSetupService.RunElevatedInstall(switchToModeSlot: false), cancellationToken).ConfigureAwait(false);
                 if (!installed || !EndpointSetupService.IsEndpointConfigured(endpoint.EndpointGuid))
                     throw new InvalidOperationException(Strings.LogErrorAudioSetupCanceled);
             }
 
-            _activeEndpointGuid = endpoint.EndpointGuid;
             reportUserLog(string.Format(Strings.LogAudioHookReady, endpoint.FriendlyName));
 
             if (_isolator is null)
@@ -106,9 +115,16 @@ internal sealed class RealtimeAudioBridgeService : IDisposable
                 _isolator.ResetStreamState();
             }
 
-            await ConnectSharedBridgeWithRetryAsync(cancellationToken).ConfigureAwait(false);
+            StartSilentKeepAliveStream();
+            await ConnectAndVerifyLiveBridgeAsync(cancellationToken).ConfigureAwait(false);
             StartWorkerThread();
             reportUserLog(Strings.LogRunningActive);
+        }
+        catch
+        {
+            StopSilentKeepAliveStream();
+            CloseSharedBridgeHandles();
+            throw;
         }
         finally
         {
@@ -117,7 +133,7 @@ internal sealed class RealtimeAudioBridgeService : IDisposable
         }
     }
 
-    /// <summary>Immediately switches the shared bridge back to zero-latency pass-through and stops the worker thread.</summary>
+    /// <summary>Immediately switches the shared bridge back to zero-latency pass-through and stops worker threads.</summary>
     public void StopFiltering()
     {
         CancellationTokenSource? cts;
@@ -135,38 +151,81 @@ internal sealed class RealtimeAudioBridgeService : IDisposable
         if (cts is not null)
         {
             try { cts.Cancel(); } catch { }
-            _inputEvent?.Set();
             if (worker is not null && worker.IsAlive)
                 worker.Join(TimeSpan.FromMilliseconds(500));
             cts.Dispose();
         }
 
+        StopSilentKeepAliveStream();
         CloseSharedBridgeHandles();
         Log("Real-time filtering stopped; audio pass-through restored.", isRun: IsLogEnabled);
     }
 
-    async Task ConnectSharedBridgeWithRetryAsync(CancellationToken cancellationToken)
+    async Task ConnectAndVerifyLiveBridgeAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await VerifyBridgeCallbacksWithRetryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException firstEx)
+        {
+            // Recovery path: if the driver skips Endpoint Effect (,7), automatically switch to Mode Effect (,6)
+            string diagText = ReadHookDiagnosticTail();
+            Log($"Endpoint slot did not tick ({firstEx.Message}); diag={diagText}; attempting Mode Effect slot recovery.", isRun: IsLogEnabled);
+
+            StopSilentKeepAliveStream();
+            CloseSharedBridgeHandles();
+
+            bool switched = await Task.Run(() => EndpointSetupService.RunElevatedInstall(switchToModeSlot: true), cancellationToken).ConfigureAwait(false);
+            if (!switched)
+                throw;
+
+            StartSilentKeepAliveStream();
+            await VerifyBridgeCallbacksWithRetryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    async Task VerifyBridgeCallbacksWithRetryAsync(CancellationToken cancellationToken)
     {
         await Resilience.ExecuteResilientlyAsync(
             async token =>
             {
-                EndpointSetupService.WakeRenderEndpoint();
-                await Task.Delay(40, token).ConfigureAwait(false);
                 OpenSharedBridgeHandles();
+                int before = CurrentHookCallbackCount;
+                EndpointSetupService.WakeRenderEndpointOnce();
+                await Task.Delay(90, token).ConfigureAwait(false);
+                int after = CurrentHookCallbackCount;
+                Log($"Bridge callback probe; before={before}; after={after}", isRun: IsLogEnabled);
+                if (after == before)
+                    throw new TimeoutException($"Audio graph processor callbacks did not advance (count={after}).");
             },
-            shouldRetry: ex => ex is FileNotFoundException or WaitHandleCannotBeOpenedException or IOException or UnauthorizedAccessException,
+            shouldRetry: ex => ex is IOException or TimeoutException or UnauthorizedAccessException,
             cancellationToken: cancellationToken,
-            retryCount: 6,
+            retryCount: 4,
             attemptTimeout: TimeSpan.FromSeconds(4),
-            totalTimeout: TimeSpan.FromSeconds(20),
-            retryDelay: TimeSpan.FromMilliseconds(150)).ConfigureAwait(false);
+            totalTimeout: TimeSpan.FromSeconds(16),
+            retryDelay: TimeSpan.FromMilliseconds(180)).ConfigureAwait(false);
     }
 
     unsafe void OpenSharedBridgeHandles()
     {
-        CloseSharedBridgeHandles();
+        if (_basePtr != 0)
+            return;
 
-        _mmf = MemoryMappedFile.OpenExisting(SharedBridgeMapName, MemoryMappedFileRights.ReadWrite);
+        var stream = new FileStream(
+            SystemBridgeFilePath,
+            FileMode.Open,
+            FileAccess.ReadWrite,
+            FileShare.ReadWrite | FileShare.Delete);
+
+        _mmf = MemoryMappedFile.CreateFromFile(
+            stream,
+            mapName: null,
+            capacity: TotalBridgeBytes,
+            MemoryMappedFileAccess.ReadWrite,
+            HandleInheritability.None,
+            leaveOpen: false);
+
         _accessor = _mmf.CreateViewAccessor(0, TotalBridgeBytes, MemoryMappedFileAccess.ReadWrite);
         byte* ptr = null;
         _accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
@@ -174,18 +233,109 @@ internal sealed class RealtimeAudioBridgeService : IDisposable
 
         BridgeHeader* header = (BridgeHeader*)ptr;
         if (Volatile.Read(ref header->Magic) != SharedBridgeMagic)
-            throw new IOException("Shared audio bridge header is not initialized yet.");
+            throw new IOException("Shared audio bridge header signature mismatch.");
 
+        Log($"Opened file-backed shared bridge; sr={header->SampleRate}; ch={header->Channels}; initCount={header->HookInitCount}; callbacks={header->HookCallbackCount}", isRun: IsLogEnabled);
+    }
+
+    void StartSilentKeepAliveStream()
+    {
+        StopSilentKeepAliveStream();
+        var cts = new CancellationTokenSource();
+        _keepAliveCts = cts;
+        _keepAliveThread = new Thread(() => SilentKeepAliveLoop(cts.Token))
+        {
+            Name = "VoiceOnlyStandbyGuard",
+            IsBackground = true
+        };
+        _keepAliveThread.Start();
+    }
+
+    void StopSilentKeepAliveStream()
+    {
+        var cts = _keepAliveCts;
+        var thread = _keepAliveThread;
+        _keepAliveCts = null;
+        _keepAliveThread = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+            if (thread is not null && thread.IsAlive)
+                thread.Join(TimeSpan.FromMilliseconds(400));
+            cts.Dispose();
+        }
+    }
+
+    static unsafe void SilentKeepAliveLoop(CancellationToken token)
+    {
+        PInvoke.CoInitializeEx(null, COINIT.COINIT_MULTITHREADED);
         try
         {
-            _inputEvent = EventWaitHandle.OpenExisting(SharedBridgeEventName);
-        }
-        catch (WaitHandleCannotBeOpenedException)
-        {
-            _inputEvent = null;
-        }
+            HRESULT hr = PInvoke.CoCreateInstance(
+                typeof(MMDeviceEnumerator).GUID,
+                null,
+                CLSCTX.CLSCTX_ALL,
+                out IMMDeviceEnumerator? enumerator);
+            if (hr.Failed || enumerator is null)
+                return;
 
-        Log($"Connected to shared audio bridge; sampleRate={header->SampleRate}; channels={header->Channels}; callbacks={header->HookCallbackCount}", isRun: IsLogEnabled);
+            IMMDevice? endpoint = null;
+            IAudioClient? client = null;
+            IAudioRenderClient? renderClient = null;
+            WAVEFORMATEX* mixFormat = null;
+            try
+            {
+                enumerator.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eConsole, out endpoint);
+                Guid iidAudioClient = typeof(IAudioClient).GUID;
+                endpoint.Activate(&iidAudioClient, CLSCTX.CLSCTX_ALL, null, out object clientObj);
+                client = (IAudioClient)clientObj;
+                client.GetMixFormat(&mixFormat);
+                client.Initialize(AUDCLNT_SHAREMODE.AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, mixFormat, null);
+                client.GetBufferSize(out uint bufferFrames);
+
+                Guid iidRender = typeof(IAudioRenderClient).GUID;
+                client.GetService(&iidRender, out void* renderPtr);
+                if (renderPtr == null)
+                    return;
+
+                renderClient = (IAudioRenderClient)Marshal.GetObjectForIUnknown((IntPtr)renderPtr);
+                Marshal.Release((IntPtr)renderPtr);
+
+                renderClient.GetBuffer(bufferFrames, out _);
+                renderClient.ReleaseBuffer(bufferFrames, (uint)_AUDCLNT_BUFFERFLAGS.AUDCLNT_BUFFERFLAGS_SILENT);
+                client.Start();
+
+                while (!token.IsCancellationRequested)
+                {
+                    Thread.Sleep(35);
+                    client.GetCurrentPadding(out uint padding);
+                    uint avail = bufferFrames > padding ? bufferFrames - padding : 0u;
+                    if (avail > 0)
+                    {
+                        renderClient.GetBuffer(avail, out _);
+                        renderClient.ReleaseBuffer(avail, (uint)_AUDCLNT_BUFFERFLAGS.AUDCLNT_BUFFERFLAGS_SILENT);
+                    }
+                }
+
+                client.Stop();
+            }
+            finally
+            {
+                if (mixFormat != null) PInvoke.CoTaskMemFree(mixFormat);
+                if (renderClient is not null) Marshal.FinalReleaseComObject(renderClient);
+                if (client is not null) Marshal.FinalReleaseComObject(client);
+                if (endpoint is not null) Marshal.FinalReleaseComObject(endpoint);
+                Marshal.FinalReleaseComObject(enumerator);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"SilentKeepAliveLoop ended: {ex.Message}", isRun: IsLogEnabled);
+        }
+        finally
+        {
+            PInvoke.CoUninitialize();
+        }
     }
 
     void StartWorkerThread()
@@ -207,6 +357,7 @@ internal sealed class RealtimeAudioBridgeService : IDisposable
 
     unsafe void WorkerLoop(CancellationToken token)
     {
+        _ = WinMmTimer.timeBeginPeriod(1);
         try
         {
             if (_basePtr == 0 || _isolator is null)
@@ -246,10 +397,7 @@ internal sealed class RealtimeAudioBridgeService : IDisposable
 
                 if (availableFrames <= 0)
                 {
-                    if (_inputEvent is not null)
-                        _inputEvent.WaitOne(12);
-                    else
-                        Thread.Sleep(4);
+                    Thread.Sleep(2);
                     continue;
                 }
 
@@ -301,6 +449,7 @@ internal sealed class RealtimeAudioBridgeService : IDisposable
         finally
         {
             DeactivateBridgeHeaderImmediate();
+            _ = WinMmTimer.timeEndPeriod(1);
         }
     }
 
@@ -330,7 +479,21 @@ internal sealed class RealtimeAudioBridgeService : IDisposable
         }
         _accessor?.Dispose(); _accessor = null;
         _mmf?.Dispose(); _mmf = null;
-        _inputEvent?.Dispose(); _inputEvent = null;
+    }
+
+    static string ReadHookDiagnosticTail()
+    {
+        try
+        {
+            if (!File.Exists(SystemHookDiagPath))
+                return "no-diag-file";
+            string text = File.ReadAllText(SystemHookDiagPath);
+            return text.Length > 400 ? text[^400..] : text;
+        }
+        catch (Exception ex)
+        {
+            return ex.Message;
+        }
     }
 
     /// <summary>Stops filtering, restores immediate audio pass-through, and releases ONNX and IPC handles.</summary>
@@ -339,5 +502,14 @@ internal sealed class RealtimeAudioBridgeService : IDisposable
         StopFiltering();
         _isolator?.Dispose();
         _isolator = null;
+    }
+
+    static class WinMmTimer
+    {
+        [DllImport("winmm.dll", ExactSpelling = true)]
+        public static extern uint timeBeginPeriod(uint uPeriod);
+
+        [DllImport("winmm.dll", ExactSpelling = true)]
+        public static extern uint timeEndPeriod(uint uPeriod);
     }
 }

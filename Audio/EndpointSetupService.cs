@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -16,8 +17,8 @@ namespace VoiceOnly.Audio;
 internal sealed record AudioEndpointDescriptor(string FullDeviceId, string EndpointGuid, string FriendlyName);
 
 /// <summary>
-/// Manages registration and verification of the user-mode audio processor COM library
-/// on the active Windows audio output endpoint.
+/// Manages registration, file-backed shared bridge provisioning, and verification of the user-mode
+/// audio processor COM library on the active Windows audio output endpoint.
 /// </summary>
 internal static class EndpointSetupService
 {
@@ -32,6 +33,7 @@ internal static class EndpointSetupService
     const string ModeProcessingModesProperty = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},6";
     const string EndpointProcessingModesProperty = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},7";
     const string DisableEnhancementsProperty = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
+    const string AudioServiceSidString = "S-1-5-80-2970612574-78537857-698502321-558674196-1451644582";
 
     /// <summary>Queries the current default Windows playback device identifier, endpoint GUID, and display name.</summary>
     /// <returns>The active default playback endpoint descriptor.</returns>
@@ -51,6 +53,7 @@ internal static class EndpointSetupService
             enumerator.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eConsole, out endpoint);
             if (endpoint is null)
                 throw new InvalidOperationException("No active default audio playback endpoint found.");
+
             PWSTR rawId = default;
             endpoint.GetId(&rawId);
             string fullId;
@@ -79,14 +82,18 @@ internal static class EndpointSetupService
         }
     }
 
-    /// <summary>Checks whether the embedded audio processor library and endpoint effect registration are active for <paramref name="endpointGuid"/>.</summary>
+    /// <summary>Checks whether the embedded audio processor library, shared bridge file, and endpoint effect registration are up to date.</summary>
     /// <param name="endpointGuid">The render endpoint GUID including braces.</param>
-    /// <returns><c>true</c> if fully installed and up to date; otherwise <c>false</c>.</returns>
+    /// <returns><c>true</c> if fully configured and current; otherwise <c>false</c>.</returns>
     public static bool IsEndpointConfigured(string endpointGuid)
     {
         try
         {
-            if (!File.Exists(SystemHookDllPath))
+            if (!File.Exists(SystemHookDllPath) || !File.Exists(SystemBridgeFilePath))
+                return false;
+
+            var bridgeInfo = new FileInfo(SystemBridgeFilePath);
+            if (bridgeInfo.Length != RealtimeAudioBridgeService.TotalBridgeBytes)
                 return false;
 
             byte[] embeddedBytes = ReadEmbeddedHookBytes();
@@ -118,22 +125,24 @@ internal static class EndpointSetupService
     }
 
     /// <summary>Launches the current executable elevated to perform one-time audio endpoint configuration.</summary>
+    /// <param name="switchToModeSlot">When true, hooks the Mode Effect slot (,6) instead of Endpoint Effect (,7).</param>
     /// <returns><c>true</c> if the elevated setup completed with exit code 0.</returns>
-    public static bool RunElevatedInstall()
+    public static bool RunElevatedInstall(bool switchToModeSlot = false)
     {
         Stopwatch sw = Stopwatch.StartNew();
         try
         {
+            string args = switchToModeSlot ? $"{InstallHookArg} --mode-slot" : InstallHookArg;
             var psi = new ProcessStartInfo
             {
                 FileName = ThisExePath,
-                Arguments = InstallHookArg,
+                Arguments = args,
                 UseShellExecute = true,
                 Verb = "runas",
                 WorkingDirectory = ThisExeFolder
             };
 
-            Log($"Starting elevated endpoint configuration; exe={ThisExePath}", isRun: IsLogEnabled);
+            Log($"Starting elevated endpoint configuration; exe={ThisExePath}; args={args}", isRun: IsLogEnabled);
             using Process? proc = Process.Start(psi);
             if (proc is null)
                 return false;
@@ -149,20 +158,22 @@ internal static class EndpointSetupService
         }
     }
 
-    /// <summary>Executes inside the elevated helper process to register the audio processor on the default render endpoint and restart Audio Service.</summary>
+    /// <summary>Executes inside the elevated helper process to deploy the hook, provision the shared bridge file, register COM, and restart Audio Service.</summary>
+    /// <param name="forceModeSlot">When true, attaches to the Mode Effect slot (,6) for drivers that skip Endpoint Effect (,7).</param>
     /// <returns>Process exit code (0 on success).</returns>
-    public static int ExecuteElevatedInstallCore()
+    public static int ExecuteElevatedInstallCore(bool forceModeSlot = false)
     {
         var outcome = RunSafely(() =>
         {
             var endpoint = GetDefaultRenderEndpoint();
-            Log($"Installing audio processor for endpoint={endpoint.FriendlyName} ({endpoint.EndpointGuid})", isRun: IsLogEnabled);
+            Log($"Installing audio processor; endpoint={endpoint.FriendlyName} ({endpoint.EndpointGuid}); forceModeSlot={forceModeSlot}", isRun: IsLogEnabled);
 
-            DeployHookBinary();
+            StopAudioServiceOnly();
+            DeployHookAndBridgeFiles();
             RegisterComProcessor();
-            ConfigureEndpointProperties(endpoint.EndpointGuid);
-            RestartWindowsAudioService();
-            WakeRenderEndpoint();
+            ConfigureEndpointProperties(endpoint.EndpointGuid, forceModeSlot);
+            StartAudioServiceOnly();
+            WakeRenderEndpointOnce();
         });
 
         return outcome.Succeeded ? 0 : 1;
@@ -182,37 +193,24 @@ internal static class EndpointSetupService
                     foreach (string endpointGuid in backupRoot.GetSubKeyNames())
                     {
                         using var epBackup = backupRoot.OpenSubKey(endpointGuid, writable: false);
-                        string? slot = epBackup?.GetValue("SlotPropertyName") as string;
-                        string? original = epBackup?.GetValue("OriginalEffectClsid") as string;
-                        if (!string.IsNullOrWhiteSpace(slot))
-                        {
-                            using var fxKey = hklm.OpenSubKey(
-                                $@"{RenderEndpointsBaseKeyPath}\{endpointGuid}\FxProperties",
-                                RegistryKeyPermissionCheck.ReadWriteSubTree,
-                                RegistryRights.SetValue | RegistryRights.QueryValues);
-                            if (fxKey is not null)
-                            {
-                                if (string.IsNullOrEmpty(original))
-                                    fxKey.DeleteValue(slot, throwOnMissingValue: false);
-                                else
-                                    fxKey.SetValue(slot, original, RegistryValueKind.String);
-                            }
-                        }
+                        RestoreSlotFromBackup(hklm, endpointGuid, epBackup, "SlotPropertyName", "OriginalEffectClsid");
+                        RestoreSlotFromBackup(hklm, endpointGuid, epBackup, "SecondarySlotPropertyName", "SecondaryOriginalClsid");
                     }
                 }
             }
 
+            StopAudioServiceOnly();
             hklm.DeleteSubKeyTree(@"SOFTWARE\VoiceOnly", throwOnMissingSubKey: false);
             hklm.DeleteSubKeyTree($@"SOFTWARE\Classes\CLSID\{ProcessorClsidText}", throwOnMissingSubKey: false);
             hklm.DeleteSubKeyTree($@"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{ProcessorClsidText}", throwOnMissingSubKey: false);
-            RestartWindowsAudioService();
+            StartAudioServiceOnly();
         });
 
         return outcome.Succeeded ? 0 : 1;
     }
 
-    /// <summary>Briefly initializes a shared WASAPI audio client on the default render endpoint so the Windows audio graph instantiates the processor immediately.</summary>
-    public static unsafe void WakeRenderEndpoint()
+    /// <summary>Submits a brief 60 ms silent buffer to the default render endpoint so the Windows audio graph locks and ticks immediately.</summary>
+    public static unsafe void WakeRenderEndpointOnce()
     {
         try
         {
@@ -220,12 +218,13 @@ internal static class EndpointSetupService
                 typeof(MMDeviceEnumerator).GUID,
                 null,
                 CLSCTX.CLSCTX_ALL,
-                out IMMDeviceEnumerator enumerator);
+                out IMMDeviceEnumerator? enumerator);
             if (hr.Failed || enumerator is null)
                 return;
 
             IMMDevice? endpoint = null;
             IAudioClient? client = null;
+            IAudioRenderClient? renderClient = null;
             WAVEFORMATEX* mixFormat = null;
             try
             {
@@ -234,14 +233,28 @@ internal static class EndpointSetupService
                 endpoint.Activate(&iidAudioClient, CLSCTX.CLSCTX_ALL, null, out object clientObj);
                 client = (IAudioClient)clientObj;
                 client.GetMixFormat(&mixFormat);
-                client.Initialize(AUDCLNT_SHAREMODE.AUDCLNT_SHAREMODE_SHARED, 0, 300_000, 0, mixFormat, null);
+                client.Initialize(AUDCLNT_SHAREMODE.AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, mixFormat, null);
+
+                client.GetBufferSize(out uint bufferFrames);
+                Guid iidRenderClient = typeof(IAudioRenderClient).GUID;
+                client.GetService(&iidRenderClient, out void* renderPtr);
+                if (renderPtr != null)
+                {
+                    renderClient = (IAudioRenderClient)Marshal.GetObjectForIUnknown((IntPtr)renderPtr);
+                    Marshal.Release((IntPtr)renderPtr);
+                    uint writeFrames = Math.Min(bufferFrames, 2400u);
+                    renderClient.GetBuffer(writeFrames, out _);
+                    renderClient.ReleaseBuffer(writeFrames, (uint) _AUDCLNT_BUFFERFLAGS.AUDCLNT_BUFFERFLAGS_SILENT);
+                }
+
                 client.Start();
-                Thread.Sleep(25);
+                Thread.Sleep(65);
                 client.Stop();
             }
             finally
             {
                 if (mixFormat != null) PInvoke.CoTaskMemFree(mixFormat);
+                if (renderClient is not null) Marshal.FinalReleaseComObject(renderClient);
                 if (client is not null) Marshal.FinalReleaseComObject(client);
                 if (endpoint is not null) Marshal.FinalReleaseComObject(endpoint);
                 Marshal.FinalReleaseComObject(enumerator);
@@ -249,43 +262,84 @@ internal static class EndpointSetupService
         }
         catch (Exception ex)
         {
-            Log($"WakeRenderEndpoint diagnostic notice: {ex.Message}", isRun: IsLogEnabled);
+            Log($"WakeRenderEndpointOnce notice: {ex.Message}", isRun: IsLogEnabled);
         }
     }
 
-    static void DeployHookBinary()
+    static void RestoreSlotFromBackup(RegistryKey hklm, string endpointGuid, RegistryKey? epBackup, string slotKeyName, string origKeyName)
+    {
+        string? slot = epBackup?.GetValue(slotKeyName) as string;
+        if (string.IsNullOrWhiteSpace(slot))
+            return;
+
+        string? original = epBackup?.GetValue(origKeyName) as string;
+        using var fxKey = hklm.OpenSubKey(
+            $@"{RenderEndpointsBaseKeyPath}\{endpointGuid}\FxProperties",
+            RegistryKeyPermissionCheck.ReadWriteSubTree,
+            RegistryRights.SetValue | RegistryRights.QueryValues);
+        if (fxKey is null)
+            return;
+
+        if (string.IsNullOrEmpty(original))
+            fxKey.DeleteValue(slot, throwOnMissingValue: false);
+        else
+            fxKey.SetValue(slot, original, RegistryValueKind.String);
+    }
+
+    static void DeployHookAndBridgeFiles()
     {
         Directory.CreateDirectory(SystemHookDirectory);
 
         var dirInfo = new DirectoryInfo(SystemHookDirectory);
-        DirectorySecurity security = dirInfo.GetAccessControl();
-        security.AddAccessRule(new FileSystemAccessRule(
-            new SecurityIdentifier(WellKnownSidType.LocalServiceSid, null),
-            FileSystemRights.ReadAndExecute,
-            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-            PropagationFlags.None,
-            AccessControlType.Allow));
-        security.AddAccessRule(new FileSystemAccessRule(
-            new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
-            FileSystemRights.ReadAndExecute,
-            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-            PropagationFlags.None,
-            AccessControlType.Allow));
-        dirInfo.SetAccessControl(security);
+        DirectorySecurity dirSecurity = dirInfo.GetAccessControl();
+        var localServiceSid = new SecurityIdentifier(WellKnownSidType.LocalServiceSid, null);
+        var everyoneSid = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+        var audioSrvSid = new SecurityIdentifier(AudioServiceSidString);
 
-        byte[] hookBytes = ReadEmbeddedHookBytes();
-        if (File.Exists(SystemHookDllPath))
+        foreach (SecurityIdentifier sid in new[] { localServiceSid, everyoneSid, audioSrvSid })
         {
-            byte[] curHash = SHA256.HashData(File.ReadAllBytes(SystemHookDllPath));
-            byte[] newHash = SHA256.HashData(hookBytes);
-            if (curHash.AsSpan().SequenceEqual(newHash))
-                return;
-
-            StopAudioServiceOnly();
+            dirSecurity.AddAccessRule(new FileSystemAccessRule(
+                sid,
+                FileSystemRights.ReadAndExecute,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
         }
+        dirInfo.SetAccessControl(dirSecurity);
 
+        // 1. Write signed VoiceOnlyHook.dll (ReadAndExecute for audio service & users, Write only for Admins/SYSTEM)
+        byte[] hookBytes = ReadEmbeddedHookBytes();
         File.WriteAllBytes(SystemHookDllPath, hookBytes);
-        Log($"Deployed signed hook binary; path={SystemHookDllPath}; bytes={hookBytes.Length}", isRun: IsLogEnabled);
+        GrantFileAccess(SystemHookDllPath, FileSystemRights.ReadAndExecute, localServiceSid, everyoneSid, audioSrvSid);
+
+        // 2. Provision file-backed shared memory AudioBridge.bin (Read + Write for audio service & desktop user)
+        byte[] initialBridge = new byte[RealtimeAudioBridgeService.TotalBridgeBytes];
+        BinaryPrimitives.WriteInt32LittleEndian(initialBridge.AsSpan(0, 4), SharedBridgeMagic);
+        BinaryPrimitives.WriteInt32LittleEndian(initialBridge.AsSpan(4, 4), SharedBridgeProtocolVersion);
+        BinaryPrimitives.WriteInt32LittleEndian(initialBridge.AsSpan(8, 4), 48000);
+        BinaryPrimitives.WriteInt32LittleEndian(initialBridge.AsSpan(12, 4), 2);
+        PInvoke.QueryPerformanceFrequency(out long qpcFreq);
+        BinaryPrimitives.WriteInt64LittleEndian(initialBridge.AsSpan(40, 8), qpcFreq);
+
+        File.WriteAllBytes(SystemBridgeFilePath, initialBridge);
+        GrantFileAccess(SystemBridgeFilePath, FileSystemRights.Modify, localServiceSid, everyoneSid, audioSrvSid);
+
+        // 3. Provision diagnostic trace log file writable by audio service
+        File.WriteAllText(SystemHookDiagPath, string.Empty, new UTF8Encoding(false));
+        GrantFileAccess(SystemHookDiagPath, FileSystemRights.Modify, localServiceSid, everyoneSid, audioSrvSid);
+
+        Log($"Provisioned hook binary ({hookBytes.Length}B) and shared bridge ({initialBridge.Length}B) under {SystemHookDirectory}", isRun: IsLogEnabled);
+    }
+
+    static void GrantFileAccess(string filePath, FileSystemRights rights, params SecurityIdentifier[] sids)
+    {
+        var fi = new FileInfo(filePath);
+        FileSecurity fs = fi.GetAccessControl();
+        foreach (SecurityIdentifier sid in sids)
+        {
+            fs.AddAccessRule(new FileSystemAccessRule(sid, rights, AccessControlType.Allow));
+        }
+        fi.SetAccessControl(fs);
     }
 
     static void RegisterComProcessor()
@@ -322,10 +376,15 @@ internal static class EndpointSetupService
         }
     }
 
-    static void ConfigureEndpointProperties(string endpointGuid)
+    static void ConfigureEndpointProperties(string endpointGuid, bool forceModeSlot)
     {
         using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-        string slotProperty = SelectEffectSlotProperty(hklm, endpointGuid, out string modesProperty);
+        string slotProperty = forceModeSlot
+            ? ModeEffectProperty
+            : SelectEffectSlotProperty(hklm, endpointGuid, out _);
+        string modesProperty = slotProperty == ModeEffectProperty
+            ? ModeProcessingModesProperty
+            : EndpointProcessingModesProperty;
 
         using var fxKey = hklm.OpenSubKey(
             $@"{RenderEndpointsBaseKeyPath}\{endpointGuid}\FxProperties",
@@ -333,19 +392,27 @@ internal static class EndpointSetupService
             RegistryRights.SetValue | RegistryRights.QueryValues)
             ?? throw new InvalidOperationException($"Unable to open FxProperties for {endpointGuid}.");
 
-        string existingClsid = (fxKey.GetValue(slotProperty) as string) ?? string.Empty;
+        using var backupKey = hklm.CreateSubKey($@"{VoiceOnlyRegistryBase}\{endpointGuid}", writable: true);
 
-        using (var backupKey = hklm.CreateSubKey($@"{VoiceOnlyRegistryBase}\{endpointGuid}", writable: true))
+        // If switching from Endpoint slot to Mode slot, restore the previous Endpoint slot first so only one post-mix hook runs
+        if (forceModeSlot && backupKey.GetValue("SlotPropertyName") as string == EndpointEffectProperty)
         {
-            if (!string.Equals(existingClsid, ProcessorClsidText, StringComparison.OrdinalIgnoreCase))
-            {
-                backupKey.SetValue("OriginalEffectClsid", existingClsid, RegistryValueKind.String);
-                backupKey.SetValue("SlotPropertyName", slotProperty, RegistryValueKind.String);
+            string prevOrig = (backupKey.GetValue("OriginalEffectClsid") as string) ?? string.Empty;
+            if (string.IsNullOrEmpty(prevOrig))
+                fxKey.DeleteValue(EndpointEffectProperty, throwOnMissingValue: false);
+            else
+                fxKey.SetValue(EndpointEffectProperty, prevOrig, RegistryValueKind.String);
+        }
 
-                Directory.CreateDirectory(AppPaths.UserData);
-                string backupFile = Path.Combine(AppPaths.UserData, $"EndpointBackup_{endpointGuid.Trim('{', '}')}.txt");
-                File.WriteAllText(backupFile, $"{slotProperty}={existingClsid}{Environment.NewLine}", new UTF8Encoding(false));
-            }
+        string existingClsid = (fxKey.GetValue(slotProperty) as string) ?? string.Empty;
+        if (!string.Equals(existingClsid, ProcessorClsidText, StringComparison.OrdinalIgnoreCase))
+        {
+            backupKey.SetValue("OriginalEffectClsid", existingClsid, RegistryValueKind.String);
+            backupKey.SetValue("SlotPropertyName", slotProperty, RegistryValueKind.String);
+
+            Directory.CreateDirectory(AppPaths.UserData);
+            string backupFile = Path.Combine(AppPaths.UserData, $"EndpointBackup_{endpointGuid.Trim('{', '}')}.txt");
+            File.WriteAllText(backupFile, $"{slotProperty}={existingClsid}{Environment.NewLine}", new UTF8Encoding(false));
         }
 
         fxKey.SetValue(slotProperty, ProcessorClsidText, RegistryValueKind.String);
@@ -358,6 +425,13 @@ internal static class EndpointSetupService
 
     static string SelectEffectSlotProperty(RegistryKey hklm, string endpointGuid, out string modesProperty)
     {
+        using var backupKey = hklm.OpenSubKey($@"{VoiceOnlyRegistryBase}\{endpointGuid}", writable: false);
+        if (backupKey?.GetValue("SlotPropertyName") is string savedSlot && !string.IsNullOrWhiteSpace(savedSlot))
+        {
+            modesProperty = savedSlot == ModeEffectProperty ? ModeProcessingModesProperty : EndpointProcessingModesProperty;
+            return savedSlot;
+        }
+
         using var propKey = hklm.OpenSubKey($@"{RenderEndpointsBaseKeyPath}\{endpointGuid}\Properties", writable: false);
         bool isCombinedBluetooth = propKey?.GetValue(CombinedDeviceProperty) is not null;
         if (isCombinedBluetooth)
@@ -398,35 +472,29 @@ internal static class EndpointSetupService
         return ms.ToArray();
     }
 
-    static unsafe void StopAudioServiceOnly()
-    {
-        using var scm = PInvoke.OpenSCManager((string?)null, null, PInvoke.SC_MANAGER_ALL_ACCESS);
-        if (scm.IsInvalid) return;
-
-        using var svc = PInvoke.OpenService(scm, "Audiosrv", PInvoke.SERVICE_STOP | PInvoke.SERVICE_QUERY_STATUS);
-        if (svc.IsInvalid) return;
-
-        SERVICE_STATUS status = default;
-        PInvoke.ControlService(svc, PInvoke.SERVICE_CONTROL_STOP, out status);
-        WaitForServiceState(svc, SERVICE_STATUS_CURRENT_STATE.SERVICE_STOPPED, TimeSpan.FromSeconds(10));
-    }
-
-    static unsafe void RestartWindowsAudioService()
+    static void StopAudioServiceOnly()
     {
         using var scm = PInvoke.OpenSCManager((string?)null, null, PInvoke.SC_MANAGER_ALL_ACCESS);
         if (scm.IsInvalid)
             throw new InvalidOperationException($"OpenSCManager failed with Win32 error {Marshal.GetLastWin32Error()}.");
 
-        using var svc = PInvoke.OpenService(
-            scm,
-            "Audiosrv",
-            PInvoke.SERVICE_START | PInvoke.SERVICE_STOP | PInvoke.SERVICE_QUERY_STATUS);
+        using var svc = PInvoke.OpenService(scm, "Audiosrv", PInvoke.SERVICE_STOP | PInvoke.SERVICE_QUERY_STATUS);
         if (svc.IsInvalid)
             throw new InvalidOperationException($"OpenService(Audiosrv) failed with Win32 error {Marshal.GetLastWin32Error()}.");
 
-        SERVICE_STATUS status = default;
-        PInvoke.ControlService(svc, PInvoke.SERVICE_CONTROL_STOP, out status);
+        PInvoke.ControlService(svc, PInvoke.SERVICE_CONTROL_STOP, out _);
         WaitForServiceState(svc, SERVICE_STATUS_CURRENT_STATE.SERVICE_STOPPED, TimeSpan.FromSeconds(15));
+    }
+
+    static void StartAudioServiceOnly()
+    {
+        using var scm = PInvoke.OpenSCManager((string?)null, null, PInvoke.SC_MANAGER_ALL_ACCESS);
+        if (scm.IsInvalid)
+            throw new InvalidOperationException($"OpenSCManager failed with Win32 error {Marshal.GetLastWin32Error()}.");
+
+        using var svc = PInvoke.OpenService(scm, "Audiosrv", PInvoke.SERVICE_START | PInvoke.SERVICE_QUERY_STATUS);
+        if (svc.IsInvalid)
+            throw new InvalidOperationException($"OpenService(Audiosrv) failed with Win32 error {Marshal.GetLastWin32Error()}.");
 
         if (!PInvoke.StartService(svc, ReadOnlySpan<string>.Empty))
         {
@@ -436,7 +504,7 @@ internal static class EndpointSetupService
         }
 
         WaitForServiceState(svc, SERVICE_STATUS_CURRENT_STATE.SERVICE_RUNNING, TimeSpan.FromSeconds(15));
-        Log("Windows Audio Service (Audiosrv) restarted cleanly.", isRun: IsLogEnabled);
+        Log("Windows Audio Service (Audiosrv) started and running.", isRun: IsLogEnabled);
     }
 
     static unsafe void WaitForServiceState(SafeHandle svc, SERVICE_STATUS_CURRENT_STATE desired, TimeSpan timeout)

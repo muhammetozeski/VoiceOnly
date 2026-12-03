@@ -4,7 +4,7 @@ using VoiceOnly.UI;
 
 namespace VoiceOnly;
 
-/// <summary>Application entry point supporting elevated hook maintenance, self-verification, and the single-instance WinForms UI.</summary>
+/// <summary>Application entry point supporting elevated hook maintenance, self-verification, live verification, and the single-instance WinForms UI.</summary>
 internal static class Program
 {
     const bool IsLogEnabled = true;
@@ -15,13 +15,19 @@ internal static class Program
         if (args.Length > 0)
         {
             if (string.Equals(args[0], InstallHookArg, StringComparison.OrdinalIgnoreCase))
-                return EndpointSetupService.ExecuteElevatedInstallCore();
+            {
+                bool forceModeSlot = args.Length > 1 && string.Equals(args[1], "--mode-slot", StringComparison.OrdinalIgnoreCase);
+                return EndpointSetupService.ExecuteElevatedInstallCore(forceModeSlot);
+            }
 
             if (string.Equals(args[0], UninstallHookArg, StringComparison.OrdinalIgnoreCase))
                 return EndpointSetupService.ExecuteElevatedUninstallCore();
 
             if (string.Equals(args[0], SelfTestArg, StringComparison.OrdinalIgnoreCase))
                 return RunSelfVerification();
+
+            if (string.Equals(args[0], LiveTestArg, StringComparison.OrdinalIgnoreCase))
+                return RunLiveBridgeVerification();
         }
 
         var initialization = ApplicationServices.Initialize();
@@ -46,6 +52,28 @@ internal static class Program
         return runResult.Succeeded ? 0 : 1;
     }
 
+    static int RunLiveBridgeVerification()
+    {
+        var init = ApplicationServices.Initialize();
+        if (!init.Succeeded)
+            return 2;
+
+        var outcome = RunSafelyAsync(async token =>
+        {
+            using var bridge = new RealtimeAudioBridgeService();
+            await bridge.StartFilteringAsync(msg => Log($"LiveTest UI: {msg}", isRun: IsLogEnabled), token).ConfigureAwait(false);
+            int startCount = bridge.CurrentHookCallbackCount;
+            await Task.Delay(500, token).ConfigureAwait(false);
+            int endCount = bridge.CurrentHookCallbackCount;
+            Log($"LiveTest active stream verified; callbacksStart={startCount}; callbacksEnd={endCount}; delta={endCount - startCount}", isRun: IsLogEnabled);
+            if (endCount <= startCount)
+                throw new InvalidOperationException("Hook callbacks did not advance during live stream test.");
+            bridge.StopFiltering();
+        }, operationName: "RunLiveBridgeVerification").GetAwaiter().GetResult();
+
+        return outcome.Succeeded ? 0 : 4;
+    }
+
     static int RunSelfVerification()
     {
         var init = ApplicationServices.Initialize();
@@ -54,7 +82,6 @@ internal static class Program
 
         var testOutcome = RunSafely(() =>
         {
-            // Verify TR -> EN -> TR localization round-trip
             var en = ApplicationServices.ChangeLanguage("en", persist: false);
             if (!en.Succeeded || Strings.ButtonStop != "Stop")
                 throw new InvalidOperationException("English localization verification failed.");
@@ -65,12 +92,11 @@ internal static class Program
 
             ApplicationServices.ChangeLanguage(Settings.Language.Value, persist: false);
 
-            // Verify embedded ONNX speech isolation model load, GPU/CPU execution, and music suppression
             using var isolator = new StreamingSpeechIsolator();
             isolator.InitializeAndWarmup(preferNvidiaGpu: Settings.PreferNvidiaGpu.Value);
 
             const int sr = 48000;
-            const int frames = sr * 2; // 2 seconds pure stereo music test
+            const int frames = sr * 2;
             float[] stereoMusic = new float[frames * 2];
             for (int i = 0; i < frames; i++)
             {

@@ -1,6 +1,8 @@
 QueryPerformanceCounter
 QueryPerformanceFrequency
 CoCreateInstance
+CoInitializeEx
+CoUninitialize
 CoTaskMemFree
 OpenSCManagerW
 OpenServiceW
@@ -21,3 +23,5 @@ IMMDeviceEnumerator
 MMDeviceEnumerator
 IMMDevice
 IAudioClient
+IAudioRenderClient
+_AUDCLNT_BUFFERFLAGS
